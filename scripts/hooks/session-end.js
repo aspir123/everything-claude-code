@@ -12,7 +12,7 @@
 const path = require('path');
 const fs = require('fs');
 const { getSessionsDir, getDateString, getTimeString, getSessionIdShort, sanitizeSessionId, getProjectName, getRepoIdentity, ensureDir, readFile, writeFile, runCommand, stripAnsi, log } = require('../lib/utils');
-const { generateSessionSummary, getContextRemainingPct, getContextThreshold } = require('../lib/llm-summary');
+const { generateSessionSummary, getContextRemainingPct, getContextThreshold, isClassifierNotice } = require('../lib/llm-summary');
 
 const SUMMARY_START_MARKER = '<!-- ECC:SUMMARY:START -->';
 const SUMMARY_END_MARKER = '<!-- ECC:SUMMARY:END -->';
@@ -29,6 +29,9 @@ const EMPTY_SESSION_BODY = '## Current State\n\n[Session context goes here]\n\n#
  */
 function userMessageText(entry) {
   if (entry.type !== 'user' && entry.role !== 'user' && entry.message?.role !== 'user') return '';
+  // After /compact or auto-compaction, Claude Code records its summary of the
+  // earlier conversation as a user entry. It is not a user ask.
+  if (entry.isCompactSummary === true) return '';
   // Support both direct content and nested message.content (Claude Code JSONL format)
   const rawContent = entry.message?.content ?? entry.content;
   // Skip tool_result carrier turns — they are not user asks.
@@ -38,7 +41,7 @@ function userMessageText(entry) {
   // `isMeta` is also used for genuine channel- and plugin-originated
   // human prompts. Exclude known structured noise instead of
   // discarding every metadata-marked user turn.
-  return HARNESS_NOISE.test(cleaned) ? '' : cleaned;
+  return HARNESS_NOISE.test(cleaned) || isClassifierNotice(cleaned) ? '' : cleaned;
 }
 
 /**
@@ -221,7 +224,7 @@ function sessionShortId(transcriptPath) {
 
 /**
  * Decide whether to call LLM for a richer summary.
- * Triggers: context remaining < 20%, or every 50 user messages as a baseline.
+ * Triggers: summary budget remaining < 20%, or every 50 user messages as a baseline.
  */
 function maybeGenerateLlmSummary(transcriptPath, summary) {
   const contextPct = getContextRemainingPct(transcriptPath);
@@ -231,7 +234,7 @@ function maybeGenerateLlmSummary(transcriptPath, summary) {
   const isPeriodicTurn = summary.totalMessages > 0 && summary.totalMessages % safeInterval === 0;
   if (!isContextLow && !isPeriodicTurn) return null;
 
-  log(`[SessionEnd] LLM summary triggered (context: ${contextPct ?? 'unknown'}%, messages: ${summary.totalMessages})`);
+  log(`[SessionEnd] LLM summary triggered (summary budget: ${contextPct ?? 'unknown'}%, messages: ${summary.totalMessages})`);
   let skipped = false;
   const llmSummary = generateSessionSummary(transcriptPath, {
     onSkip: reason => {
